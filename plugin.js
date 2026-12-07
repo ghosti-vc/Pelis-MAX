@@ -1362,8 +1362,23 @@ export async function episodes(ref) {
 }
 
 // ---- Reproducción -------------------------------------------------------------------------------
-const HOST_RANK = [/goodstream/i, /vimeos|unlimplay/i, /fastream|ok\.ru/i, /mp4upload/i, /streamwish|hgcloud|vidhide|dhcplay|hlswish|iplayerhls/i, /lulu/i, /voe|uqload|streamtape|streamlare|vidoza|supervideo|vidmoly/i, /paulinito|keki|tnmr/i, /filemoon|byse|mixdrop|mdy|netu|waaw|mega/i];
+const HOST_RANK = [
+  /voe\.|voev\.|voe-sx/i,
+  /streamwish|hgcloud|vidhide|hlswish|iplayerhls|hglink/i,
+  /fastream|ok\.ru/i,
+  /goodstream/i,
+  /vimeos|unlimplay/i,
+  /mp4upload/i,
+  /lulu/i,
+  /supervideo|uqload|vidoza|vidmoly/i,
+  /paulinito|keki|tnmr/i,
+  /filemoon|byse|mixdrop|mdy|netu|waaw|mega/i,
+];
 const rank = (u) => { const h = hostOf(u); const i = HOST_RANK.findIndex((r) => r.test(h)); return i < 0 ? 5 : i; };
+
+const LANZAR = 12;
+const resCache = new Map();
+const CACHE_MS = 10 * 60 * 1000;
 
 async function candidatesOf(src, spec) {
   if (src === "pg") return pgCandidates(spec);
@@ -1392,7 +1407,7 @@ const asDirect = (c) => ({ url: c.url, mime: /\.m3u8/i.test(c.url) ? "applicatio
 async function verifyMedia(m) {
   if (!/mpegurl/i.test(String(m && m.mime))) return true;
   try {
-    const r = await withTimeout(kino.fetch(m.url, { headers: m.headers || {} }), 4500);
+    const r = await withTimeout(kino.fetch(m.url, { headers: m.headers || {} }), 4000);
     if (!r.ok) return false;
     const t = await r.text();
     return /#EXTM3U/.test(String(t).slice(0, 400));
@@ -1411,17 +1426,23 @@ async function directWorks(c) {
   if (hit) log("resolve: directo abre con referer " + hostOf(hit.r));
   return hit ? hit.m : null;
 }
+
 export async function resolve(ref) {
   await null;
   const t0 = Date.now();
   const raw = String(ref || "");
+
+  const hit = resCache.get(raw);
+  if (hit && Date.now() - hit.t < CACHE_MS) { log("resolve: caché " + hit.label); return hit.v; }
+
   const refs = (raw.startsWith("mx|") ? raw.slice(3) : raw).split("||").filter((x) => x && x.indexOf("tt:") !== 0).slice(0, 8);
   if (!refs.length) throw kino.error("not_found", "referencia desconocida");
   const ttRef = (raw.startsWith("mx|") ? raw.slice(3) : raw).split("||").find((x) => x.indexOf("tt:") === 0) || null;
   const total = 20000;
   const left = () => total - (Date.now() - t0);
+  const guardar = (v) => { resCache.set(raw, { t: Date.now(), v, label: v.label || "" }); return v; };
 
-  // 1) servidores de todas las fuentes, a la vez
+  // 1) servidores de todas las fuentes a la vez
   const got = await Promise.allSettled(refs.map((r) => withTimeout(candidatesOf(r.slice(0, 2), r.slice(3)), 8000)));
   let cands = [];
   let lastErr = null;
@@ -1429,7 +1450,7 @@ export async function resolve(ref) {
     if (g.status === "fulfilled") cands = cands.concat(g.value);
     else { lastErr = g.reason; log("resolve: " + refs[i].slice(0, 2) + " sin servidores (" + String((g.reason && g.reason.message) || g.reason).slice(0, 40) + ")"); }
   });
-  // Respaldo: si la fuente no dio servidores reales, se busca el mismo título en las demás fuentes.
+
   let didBackup = false;
   if (ttRef && (!cands.length || cands.every((c) => c.cap)) && left() > 9000) {
     didBackup = true;
@@ -1439,7 +1460,7 @@ export async function resolve(ref) {
     const extra = await Promise.allSettled(more.map((r) => withTimeout(candidatesOf(r.slice(0, 2), r.slice(3)), 6000)));
     extra.forEach((g) => { if (g.status === "fulfilled") cands = cands.concat(g.value); });
   }
-  // Respaldo en paralelo: mientras se prueban estos servidores, se busca el mismo título en las demás fuentes.
+
   let backupP = null;
   if (ttRef && !didBackup && left() > 8000) {
     const kindB = ttRef.split(":")[2] === "m" ? "m" : "s";
@@ -1448,66 +1469,77 @@ export async function resolve(ref) {
       .then((rs) => { const o = []; rs.forEach((g) => { if (g.status === "fulfilled") g.value.forEach((c) => o.push(c)); }); return o; })
       .catch(() => []);
   }
+
   cands = cands.filter((c, i) => cands.findIndex((x) => x.url === c.url) === i);
   const useless = (c) => /dood|pinup|agl00\d\.com|playmogo|doodstream|mixdrop|susanexpect|nupload|netu|waaw|hqq/i.test(hostOf(c.url));
   const usable = cands.filter((c) => !useless(c));
   if (usable.length) cands = usable;
   cands.sort((a, b) => ((a.lang || 0) * 10 + rank(a.url)) - ((b.lang || 0) * 10 + rank(b.url)));
-  log("resolve: " + cands.length + " servidores de " + refs.length + " fuentes: " + cands.slice(0, 8).map((c) => hostOf(c.url).replace(/^www\./, "")).join(","));
+  log("resolve: " + cands.length + " servidores de " + refs.length + " fuentes: " + cands.slice(0, 10).map((c) => hostOf(c.url).replace(/^www\./, "")).join(","));
 
-  // 2) enlaces directos del mejor idioma
+  // 2) directo del mejor idioma
   const minLang = cands.length ? Math.min(...cands.map((c) => c.lang || 0)) : 0;
   const bd = cands.find((c) => isDirect(c) && (c.lang || 0) === minLang);
   if (bd) {
-    // Un enlace directo no vale si el servidor lo rechaza (403): se prueba con las cabeceras de su reproductor y, si no abre, se sigue con los demás.
     const ok = await directWorks(bd);
-    if (ok) { log("resolve: ganó (directo) " + hostOf(bd.url) + " · " + (bd.label || "")); return ok; }
-    log("resolve: el enlace directo de " + hostOf(bd.url) + " no abre, sigo con los demás servidores");
+    if (ok) { log("resolve: ganó (directo) " + hostOf(bd.url) + " · " + (bd.label || "")); return guardar(ok); }
+    log("resolve: el directo de " + hostOf(bd.url) + " no abre, sigo");
   }
 
-  // 3) reproductores: de 4 en 4 sin soltar los anteriores; gana el primero que entregue video que abra.
+  // 3) todos los reproductores a la vez, en orden de prioridad
   const embeds = cands.filter((c) => !isDirect(c) && !c.cap);
   const allEmbeds = embeds.slice();
   const capCands = cands.filter((c) => c.cap);
   const BAD = /dood|playmogo|mixdrop|susanexpect|waaw|hqq|netu|nupload/i;
   const browserOk = typeof kino.browser === "object" && kino.browser && typeof kino.browser.capture === "function";
+
   let winner = null;
   let fallback = null;
   let pending = 0;
   let captureStarted = false;
   const pendLang = new Map();
+
   const accept = async (v, c) => {
     v.label = c.label;
     const l = c.lang || 0;
-    if (await verifyMedia(v)) { if (!winner || l < winner.l) { winner = { v, l }; log("resolve: ganó " + hostOf(c.url) + " · " + (c.label || "")); } }
-    else { log("resolve: el video de " + hostOf(c.url) + " no abre, se descarta"); if (!fallback && !BAD.test(hostOf(c.url))) fallback = v; }
+    if (await verifyMedia(v)) {
+      if (!winner || l < winner.l) { winner = { v, l }; log("resolve: ganó " + hostOf(c.url) + " · " + (c.label || "")); }
+    } else {
+      log("resolve: el video de " + hostOf(c.url) + " no abre, se descarta");
+      if (!fallback && !BAD.test(hostOf(c.url))) fallback = v;
+    }
   };
+
   const start = (c) => {
     pending++;
     pendLang.set(c, c.lang || 0);
-    embedFromHtml(c.url, 0, c.referer || REF).then((v) => (v ? accept(v, c) : null))
+    embedFromHtml(c.url, 0, c.referer || REF)
+      .then((v) => (v ? accept(v, c) : null))
       .catch((e) => log("resolve: " + hostOf(c.url) + " falló " + String((e && e.message) || e).slice(0, 40)))
       .then(() => { pending--; pendLang.delete(c); });
   };
+
   const startCapture = () => {
     if (captureStarted || !browserOk || winner) return;
     const fe = capCands[0] || allEmbeds.find((c) => !BAD.test(hostOf(c.url))) || allEmbeds[0];
     if (!fe || left() < 5000) return;
     captureStarted = true;
     pending++;
-    log("resolve: sin video aún, el navegador oculto arranca en paralelo (" + hostOf(fe.page || fe.url) + ")");
+    log("resolve: el navegador oculto arranca en paralelo (" + hostOf(fe.page || fe.url) + ")");
     captureEmbed(fe.page || fe.url, Math.min(14000, left() - 1500), fe.referer)
       .then((s) => (s ? accept(s, fe) : log("resolve: el navegador no vio video")))
       .catch((e) => log("resolve: captura falló " + String((e && e.message) || e).slice(0, 60)))
       .then(() => { pending--; });
   };
+
   const waitFor = async (ms) => {
     const end = Date.now() + ms;
     while (Date.now() < end && pending > 0) {
       if (winner && !Array.from(pendLang.values()).some((l) => l < winner.l)) return;
-      await kino.sleep(200);
+      await kino.sleep(150);
     }
   };
+
   let backupDone = !backupP;
   const mergeBackup = async (ms) => {
     if (backupDone || ms < 300) return;
@@ -1520,32 +1552,39 @@ export async function resolve(ref) {
     for (const c of fresh) {
       if (c.cap) continue;
       cands.push(c);
-      if (!isDirect(c)) { embeds.push(c); allEmbeds.push(c); continue; }
+      if (!isDirect(c)) { embeds.push(c); allEmbeds.push(c); start(c); continue; }
       if (!winner && left() > 3000) {
         const ok = await directWorks(c);
-        if (ok) { winner = { v: ok, l: c.lang || 0 }; log("resolve: ganó (respaldo directo) " + hostOf(c.url) + " · " + (c.label || "")); }
+        if (ok) { winner = { v: ok, l: c.lang || 0 }; log("resolve: ganó (respaldo directo) " + hostOf(c.url)); }
       }
     }
   };
-  const rounds = async () => {
-    while (embeds.length && left() > 4500 && !winner) {
-      embeds.splice(0, 4).forEach(start);
-      await waitFor(Math.min(3500, left() - 3500));
-      if (!winner) await mergeBackup(Math.min(2500, left() - 3500));
-      if (!winner && !embeds.length) startCapture();
-    }
-  };
-  await rounds();
-  if (!winner) { await mergeBackup(Math.min(4000, left() - 3000)); await rounds(); }
-  if (!winner) startCapture();
-  if (!winner && pending > 0 && left() > 1500) await waitFor(Math.max(1500, left() - 2500));
+
+  // Lanzamiento masivo: no hay tandas, entra todo el que no exige navegador.
+  embeds.splice(0, LANZAR).forEach(start);
+
+  const tCap = Date.now() + 3000;
+  const fin = Date.now() + Math.max(6000, Math.min(14000, left() - 2000));
+  let backupLanzado = false;
+  while (!winner && Date.now() < fin) {
+    if (Date.now() > tCap) startCapture();
+    if (!backupLanzado) { backupLanzado = true; mergeBackup(5000).catch(() => {}); }
+    if (pending === 0 && !embeds.length && backupDone) break;
+    await kino.sleep(150);
+  }
+
+  if (!winner && embeds.length && left() > 4000) {
+    embeds.splice(0, 8).forEach(start);
+    await waitFor(Math.min(4000, left() - 2000));
+  }
+
   if (winner) {
-    if (Array.from(pendLang.values()).some((l) => l < winner.l)) await waitFor(1500);
-    return winner.v;
+    if (Array.from(pendLang.values()).some((l) => l < winner.l)) await waitFor(1200);
+    return guardar(winner.v);
   }
   const ld = cands.find(isDirect);
-  if (ld) return asDirect(ld);
-  if (fallback) return fallback;
+  if (ld) return guardar(asDirect(ld));
+  if (fallback) return guardar(fallback);
   throw lastErr && lastErr.code ? lastErr : kino.error("unavailable", "ningún servidor entregó el video", {
     userMessage: tr("Ningún servidor de este título se pudo abrir desde aquí. Prueba otro título.", "No server for this title could be opened from here. Try another title."),
   });
